@@ -1,6 +1,9 @@
 up-fast-downward==1.0.0
-streamlit>=1.50
+# the app uses st.components.v2 and st.tabs(key=...), tested with Streamlit 1.67
+streamlit>=1.67
 plotly>=6
-# optional, only for tools/preview_layout.py and tools/e2e_check.py:
+pillow
+numpy
+# optional, only for tools/preview_layout.py (kaleido) and the browser checks tools/e2e_*.py (playwright):
 # kaleido
 # playwright
