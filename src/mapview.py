@@ -1,13 +1,22 @@
-"""Draw one floor of the building as a north-up schematic with Plotly.
+"""Draw one floor of the building, north up, with Plotly.
+
+By default the straightened evacuation poster of the floor is the background and the map draws only
+what changes on top of it (routes, groups, blocked places, picked places). With background=False it
+draws a plain map instead (corridors, room boxes, stair and exit symbols) at the same positions.
 
 floor_figure() takes plain data (blocked node ids, group markers, routes, picked nodes) so it can be
 tested and reused without a running Streamlit app. The last trace is an invisible "pick" layer: one
 point per node, so a click on the map selects a node (see picked_nodes).
 """
+import base64
+import functools
+import io
 import math
+import os
 import re
 
 import plotly.graph_objects as go
+from PIL import Image
 
 import graph
 import layout as layout_mod
@@ -16,11 +25,17 @@ PALETTE = ["#d62728", "#2ca02c", "#1f77b4", "#ff7f0e", "#9467bd", "#17becf", "#8
            "#7f7f7f", "#bcbd22", "#0b3d91", "#b8860b"]
 FLOOR_NAME = {"L0": "Lower floor", "L1": "1st floor", "L2": "2nd floor", "L3": "3rd floor", "L4": "4th floor",
               "L5": "5th floor", "L6": "6th floor"}
-ZONE_RADIUS = {"L2_z_center": (150, 190), "L2_z_south": (130, 150), "L2_z_e": (120, 110)}
+ZONE_RADIUS = {"L2_z_center": (240, 200), "L2_z_south": (300, 230), "L2_z_e": (220, 200)}
+BACKGROUND_PX = 1400             # the poster image is sent to the browser at most this many pixels on its long side
 CORRIDOR = "#d5dae1"
 DOOR = "#9aa3ad"
 ROOM_FILL, ROOM_LINE = "#f6f3ec", "#b8b1a2"
 BLOCK_FILL, BLOCK_LINE = "#f6c1c1", "#c0392b"
+BLOCK_TINT = "rgba(232,90,90,0.30)"          # a blocked room on the poster
+STAIR_COLOR, ELEV_COLOR, EXIT_COLOR = "#4b5f8a", "#b8923a", "#2e8b57"
+PICK_COLOR = "#e6a700"                       # ring around places picked to block / unblock
+GHOST_COLOR = "#8a8f98"                      # the route before the last re-plan
+GROUP_SYMBOL = {"out": "diamond", "sheltered": "square", "stuck": "x"}   # anything else: circle
 
 _cache = {}
 
@@ -34,6 +49,21 @@ def _lay(b=None):
     if id(b) not in _cache:
         _cache[id(b)] = (b, layout_mod.Layout(b))
     return _cache[id(b)]
+
+
+@functools.lru_cache(maxsize=None)
+def background_image(floor):
+    """(data URI of a reduced JPEG copy, full width, full height) of the floor's poster, or None if missing."""
+    path = layout_mod.image_path(floor)
+    if not os.path.exists(path):
+        return None
+    with Image.open(path) as im:
+        w, h = im.size
+        small = im.convert("RGB")
+        small.thumbnail((BACKGROUND_PX, BACKGROUND_PX))
+        buf = io.BytesIO()
+        small.save(buf, format="JPEG", quality=80)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii"), w, h
 
 
 def short(b, node):
@@ -86,69 +116,91 @@ def picked_nodes(selection, floor, b=None):
     return out
 
 
-def floor_figure(floor, b=None, blocked=(), groups=(), picked=(), ghosts=(), height=780):
+def floor_figure(floor, b=None, blocked=(), groups=(), picked=(), ghosts=(), height=780, background=True):
     """groups: [{"id", "location", "status", "color", "trail": [node ids], "route": [node ids]}].
-    ghosts: [{"route": [node ids]}] the routes groups had before their latest re-plan, drawn faded underneath."""
+    ghosts: [{"route": [node ids]}] the routes groups had before their latest re-plan, drawn faded underneath.
+    background: draw on the floor's poster image (falls back to the plain map if the image is missing)."""
     b, lay = _lay(b)
     blocked, picked = set(blocked), set(picked)
     on = lambda i: b.nodes[i].get("floor") == floor and i in lay.pos  # noqa: E731
     fig = go.Figure()
-    shapes, annotations = [], []
+    shapes, annotations, images = [], [], []
+    bg = background_image(floor) if background else None
+    plain = bg is None
 
-    # zones (2nd floor): soft areas instead of corridors
+    if bg:
+        src, w, h = bg
+        images.append(dict(source=src, xref="x", yref="y", x=0, y=0, sizex=w, sizey=h, xanchor="left",
+                           yanchor="top", sizing="stretch", layer="below", opacity=0.92))
+
+    # zones (2nd floor): soft areas instead of corridors; on the poster only a blocked zone is tinted
     for i in b.of_type("zone"):
-        if on(i):
+        if on(i) and (plain or i in blocked):
             x, y = lay.pos[i]
-            rx, ry = ZONE_RADIUS.get(i, (95, 85))
-            shapes.append(dict(type="circle", x0=x - rx, x1=x + rx, y0=y - ry, y1=y + ry, layer="below",
-                               fillcolor="rgba(205,220,240,0.35)" if i not in blocked else "rgba(246,193,193,0.55)",
-                               line=dict(color="rgba(120,150,190,0.5)", width=1, dash="dot")))
+            rx, ry = ZONE_RADIUS.get(i, (170, 150))
+            shapes.append(dict(type="circle", x0=x - rx, x1=x + rx, y0=y - ry, y1=y + ry, layer="below" if plain else "above",
+                               fillcolor="rgba(205,220,240,0.35)" if i not in blocked else "rgba(232,90,90,0.28)",
+                               line=dict(color="rgba(120,150,190,0.5)" if i not in blocked else BLOCK_LINE, width=1, dash="dot")))
 
-    # corridors, doors
-    for kind, width, color in (("corridor", 15, CORRIDOR), ("open", 9, CORRIDOR), ("door", 1.5, DOOR),
-                               ("exit", 3, "#7fb77e")):
-        xs, ys = [], []
-        for e in b.edges:
-            if e["kind"] == kind and on(e["from"]) and on(e["to"]):
-                (x1, y1), (x2, y2) = lay.pos[e["from"]], lay.pos[e["to"]]
-                xs += [x1, x2, None]
-                ys += [y1, y2, None]
-        if xs:
-            fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines", line=dict(color=color, width=width),
-                                     hoverinfo="skip", showlegend=False))
+    # corridors, doors (the poster shows its own)
+    if plain:
+        for kind, width, color in (("corridor", 15, CORRIDOR), ("open", 9, CORRIDOR), ("door", 1.5, DOOR),
+                                   ("exit", 3, "#7fb77e")):
+            xs, ys = [], []
+            for e in b.edges:
+                if e["kind"] == kind and on(e["from"]) and on(e["to"]):
+                    (x1, y1), (x2, y2) = lay.pos[e["from"]], lay.pos[e["to"]]
+                    xs += [x1, x2, None]
+                    ys += [y1, y2, None]
+            if xs:
+                fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines", line=dict(color=color, width=width),
+                                         hoverinfo="skip", showlegend=False))
 
-    # rooms and restrooms as rectangles
+    # rooms and restrooms as rectangles; on the poster only blocked rooms, as a red tint over the room
     tx, ty, tt = [], [], []
     for i in b.nodes:
         if on(i) and b.nodes[i]["type"] in ("room", "restroom"):
             x, y = lay.pos[i]
             w, h = lay.sizes.get(i, (layout_mod.ROOM_W, layout_mod.ROOM_H))
             red = i in blocked
-            shapes.append(dict(type="rect", x0=x - w / 2, x1=x + w / 2, y0=y - h / 2, y1=y + h / 2, layer="below",
-                               fillcolor=BLOCK_FILL if red else ROOM_FILL, line=dict(color=BLOCK_LINE if red else ROOM_LINE, width=1.2)))
-            tx.append(x)
-            ty.append(y)
-            tt.append(short(b, i))
-    fig.add_trace(go.Scatter(x=tx, y=ty, mode="text", text=tt, textfont=dict(size=10, color="#4a4a4a"),
-                             hoverinfo="skip", showlegend=False))
+            if plain:
+                shapes.append(dict(type="rect", x0=x - w / 2, x1=x + w / 2, y0=y - h / 2, y1=y + h / 2, layer="below",
+                                   fillcolor=BLOCK_FILL if red else ROOM_FILL,
+                                   line=dict(color=BLOCK_LINE if red else ROOM_LINE, width=1.2)))
+                tx.append(x)
+                ty.append(y)
+                tt.append(short(b, i))
+            elif red:
+                shapes.append(dict(type="rect", x0=x - w / 2, x1=x + w / 2, y0=y - h / 2, y1=y + h / 2, layer="above",
+                                   fillcolor=BLOCK_TINT, line=dict(color=BLOCK_LINE, width=2)))
+    if tx:
+        fig.add_trace(go.Scatter(x=tx, y=ty, mode="text", text=tt, textfont=dict(size=10, color="#4a4a4a"),
+                                 hoverinfo="skip", showlegend=False))
 
     # corridor / zone nodes
-    ids = [i for i in b.nodes if on(i) and b.nodes[i]["type"] in ("corridor", "zone")]
-    fig.add_trace(go.Scatter(x=[lay.pos[i][0] for i in ids], y=[lay.pos[i][1] for i in ids], mode="markers",
-                             marker=dict(size=7, color=["#c0392b" if i in blocked else "#8b95a1" for i in ids]),
-                             hoverinfo="skip", showlegend=False))
+    if plain:
+        ids = [i for i in b.nodes if on(i) and b.nodes[i]["type"] in ("corridor", "zone")]
+        fig.add_trace(go.Scatter(x=[lay.pos[i][0] for i in ids], y=[lay.pos[i][1] for i in ids], mode="markers",
+                                 marker=dict(size=7, color=["#c0392b" if i in blocked else "#8b95a1" for i in ids]),
+                                 hoverinfo="skip", showlegend=False))
 
-    # stairs, elevators, exits
-    for typ, symbol, size, color in (("stair", "triangle-up", 20, "#4b5f8a"), ("elevator", "square", 17, "#b8923a"),
-                                     ("exit", "diamond", 20, "#2e8b57")):
+    # stairs, elevators, exits: full symbols on the plain map, light rings on the poster (it has its own symbols)
+    for typ, symbol, size, color in (("stair", "triangle-up", 20, STAIR_COLOR), ("elevator", "square", 17, ELEV_COLOR),
+                                     ("exit", "diamond", 20, EXIT_COLOR)):
         ids = [i for i in b.nodes if on(i) and b.nodes[i]["type"] == typ]
-        if ids:
+        if ids and plain:
             fig.add_trace(go.Scatter(
                 x=[lay.pos[i][0] for i in ids], y=[lay.pos[i][1] for i in ids], mode="markers+text",
                 marker=dict(symbol=symbol, size=size, color=["#c0392b" if i in blocked else color for i in ids],
                             line=dict(color="white", width=1.5)),
                 text=[short(b, i) for i in ids], textposition="top center" if typ != "exit" else "bottom center",
                 textfont=dict(size=11, color="#2b2b2b"), hoverinfo="skip", showlegend=False))
+        elif ids:
+            fig.add_trace(go.Scatter(
+                x=[lay.pos[i][0] for i in ids], y=[lay.pos[i][1] for i in ids], mode="markers",
+                marker=dict(symbol=symbol + "-open", size=size + 4, line=dict(width=2.5),
+                            color=["#c0392b" if i in blocked else color for i in ids]),
+                hoverinfo="skip", showlegend=False))
 
     # blocked markers
     bl = [i for i in blocked if on(i)]
@@ -167,7 +219,7 @@ def floor_figure(floor, b=None, blocked=(), groups=(), picked=(), ghosts=(), hei
                 seg_y += [lay.pos[a][1], lay.pos[c][1], None]
         if seg_x:
             fig.add_trace(go.Scatter(x=seg_x, y=seg_y, mode="lines", opacity=0.75, hoverinfo="skip", showlegend=False,
-                                     line=dict(color="#8a8f98", width=6, dash="dot"), name="old route"))
+                                     line=dict(color=GHOST_COLOR, width=6, dash="dot"), name="old route"))
 
     # routes and trails per group
     for g in groups:
@@ -192,12 +244,12 @@ def floor_figure(floor, b=None, blocked=(), groups=(), picked=(), ghosts=(), hei
         x, y = lay.pos[node]
         for k, g in enumerate(gl):
             ang = 2 * math.pi * k / max(len(gl), 1)
-            r = 0 if len(gl) == 1 else 16
+            r = 0 if len(gl) == 1 else 30
             gx.append(x + r * math.cos(ang))
             gy.append(y + r * math.sin(ang))
             gt.append(g["id"])
             gc.append(g["color"])
-            gs.append({"out": "diamond", "sheltered": "square", "stuck": "x"}.get(g.get("status"), "circle"))
+            gs.append(GROUP_SYMBOL.get(g.get("status"), "circle"))
     if gx:
         fig.add_trace(go.Scatter(x=gx, y=gy, mode="markers+text", text=gt, textposition="middle center",
                                  marker=dict(size=26, color=gc, symbol=gs, line=dict(color="white", width=2)),
@@ -207,7 +259,7 @@ def floor_figure(floor, b=None, blocked=(), groups=(), picked=(), ghosts=(), hei
     pk = [i for i in picked if on(i)]
     if pk:
         fig.add_trace(go.Scatter(x=[lay.pos[i][0] for i in pk], y=[lay.pos[i][1] for i in pk], mode="markers",
-                                 marker=dict(symbol="circle-open", size=34, line=dict(color="#e6a700", width=4)),
+                                 marker=dict(symbol="circle-open", size=34, line=dict(color=PICK_COLOR, width=4)),
                                  hoverinfo="skip", showlegend=False))
 
     # invisible pick layer, always last
@@ -220,11 +272,12 @@ def floor_figure(floor, b=None, blocked=(), groups=(), picked=(), ghosts=(), hei
         unselected=dict(marker=dict(opacity=0.001)), selected=dict(marker=dict(opacity=0.001))))
 
     x0, x1, y0, y1 = lay.bounds(floor)
-    annotations.append(dict(x=x1 - 40, y=y1 - 10, ax=x1 - 40, ay=y1 - 100, xref="x", yref="y", axref="x", ayref="y",
+    annotations.append(dict(x=x1 - 50, y=y1 - 15, ax=x1 - 50, ay=y1 - 140, xref="x", yref="y", axref="x", ayref="y",
                             showarrow=True, arrowhead=2, arrowwidth=3, arrowcolor="#333", text="<b>N</b>",
-                            font=dict(size=16), yshift=0))
+                            font=dict(size=16), yshift=0, bgcolor="rgba(255,255,255,0.8)"))
     fig.update_layout(
-        shapes=shapes, annotations=annotations, height=height, margin=dict(l=4, r=4, t=36, b=4),
+        meta={"view": floor},     # the browser keeps one zoom / pan per floor under this name (see app.keep_map_view)
+        shapes=shapes, annotations=annotations, images=images, height=height, margin=dict(l=4, r=4, t=36, b=4),
         title=dict(text="%s (north is up)" % FLOOR_NAME.get(floor, floor), font=dict(size=16), x=0.01),
         plot_bgcolor="white", paper_bgcolor="white", dragmode="pan", clickmode="event+select", hovermode="closest",
         xaxis=dict(visible=False, range=[x0, x1], constrain="domain"),
@@ -304,7 +357,7 @@ def building_figure(b=None, groups=(), blocked=(), floor=None, height=640):
         gy.append(y)
         gt.append(g["id"])
         gc.append(g["color"])
-        gs.append({"out": "diamond", "sheltered": "square", "stuck": "x"}.get(g["status"], "circle"))
+        gs.append(GROUP_SYMBOL.get(g["status"], "circle"))
         gh.append("%s - %s" % (g["id"], b.label(loc)))
     if gx:
         fig.add_trace(go.Scatter(x=gx, y=gy, mode="markers+text", text=gt, textposition="middle center", hovertext=gh,
@@ -336,3 +389,94 @@ def picked_floor(selection):
         if idx is not None and 0 <= idx < len(graph.FLOOR_ORDER):
             return graph.FLOOR_ORDER[idx]
     return None
+
+
+# ----------------------------------------------------------------------------------------------------
+# Map legend: the same symbols, colours and line styles as floor_figure, drawn as small inline SVG icons.
+def _svg(body, w=34, h=22):
+    return "<svg width='%d' height='%d' viewBox='0 0 %d %d' aria-hidden='true'>%s</svg>" % (w, h, w, h, body)
+
+
+def _marker(symbol, color, size=16, open_=False, text="", ring="white"):
+    """One Plotly-style marker centred in a 34 x 22 icon."""
+    cx, cy, r = 17, 11, size / 2
+    fill, stroke, sw = ("none", color, 2.5) if open_ else (color, ring, 1.5)
+    if symbol == "circle":
+        shape = "<circle cx='%g' cy='%g' r='%g' fill='%s' stroke='%s' stroke-width='%g'/>" % (cx, cy, r, fill, stroke, sw)
+    elif symbol == "square":
+        shape = "<rect x='%g' y='%g' width='%g' height='%g' fill='%s' stroke='%s' stroke-width='%g'/>" % (
+            cx - r * 0.85, cy - r * 0.85, r * 1.7, r * 1.7, fill, stroke, sw)
+    elif symbol == "diamond":
+        shape = "<polygon points='%g,%g %g,%g %g,%g %g,%g' fill='%s' stroke='%s' stroke-width='%g'/>" % (
+            cx, cy - r, cx + r, cy, cx, cy + r, cx - r, cy, fill, stroke, sw)
+    elif symbol == "triangle-up":
+        shape = "<polygon points='%g,%g %g,%g %g,%g' fill='%s' stroke='%s' stroke-width='%g'/>" % (
+            cx, cy - r, cx + r, cy + r * 0.8, cx - r, cy + r * 0.8, fill, stroke, sw)
+    elif symbol == "x":
+        d = r * 0.75
+        shape = ("<path d='M%g %gL%g %gM%g %gL%g %g' stroke='%s' stroke-width='%g' stroke-linecap='round'/>"
+                 % (cx - d, cy - d, cx + d, cy + d, cx + d, cy - d, cx - d, cy + d, color, max(r * 0.7, 3.5)))
+    else:
+        raise ValueError(symbol)
+    if text:
+        shape += ("<text x='%g' y='%g' font-size='9.5' font-weight='700' fill='white' text-anchor='middle' "
+                  "dominant-baseline='central'>%s</text>" % (cx, cy + 0.5, text))
+    return _svg(shape)
+
+
+def _line(color, width, dash="", opacity=1.0):
+    return _svg("<line x1='2' y1='11' x2='32' y2='11' stroke='%s' stroke-width='%g' stroke-dasharray='%s' "
+                "stroke-linecap='round' opacity='%g'/>" % (color, width, dash, opacity))
+
+
+def _room(fill, line):
+    return _svg("<rect x='5' y='3' width='24' height='16' fill='%s' stroke='%s' stroke-width='2'/>" % (fill, line))
+
+
+def legend_rows(poster=True, setup=False):
+    """[(section, [(icon svg, text)])] for the map legend. poster: the map is drawn on the poster (stairs,
+    elevators and exits are rings on the poster's own symbols); setup: the setup map (no routes, no picks)."""
+    c = group_color(0)
+    groups = [(_marker("circle", c, 21, text="g1"), "a group (colour and name as in the lists)")]
+    if not setup:
+        groups += [(_marker("diamond", c, 18), "group out of the building"),
+                   (_marker("square", c, 16), "group sheltering, waiting for responders"),
+                   (_marker("x", c, 16), "group stuck: no way out")]
+    places = [(_marker("triangle-up", STAIR_COLOR, 16, open_=poster), "stair"),
+              (_marker("square", ELEV_COLOR, 14, open_=poster), "elevator (only if responders allow it)"),
+              (_marker("diamond", EXIT_COLOR, 16, open_=poster), "exit to outside")]
+    blocked = [(_marker("x", BLOCK_LINE, 16), "blocked stair, corridor, exit or area" + (", or the hazard there" if setup else "")),
+               (_room(BLOCK_TINT if poster else BLOCK_FILL, BLOCK_LINE), "blocked room" + (", or the hazard in it" if setup else ""))]
+    if not setup:
+        blocked.append((_marker("circle", PICK_COLOR, 18, open_=True), "picked, ready to Block / Unblock"))
+    rows = [("Groups", groups)]
+    if not setup:
+        rows.append(("Routes", [(_line(c, 4, "7 5", 0.9), "planned route"),
+                                (_line(c, 3, "", 0.45), "where the group has been"),
+                                (_line(GHOST_COLOR, 5, "1 6", 0.75), "route before the last re-plan")]))
+    rows += [("Places", places), ("Blocked" if not setup else "Blocked / hazard", blocked)]
+    how = ["Hover a place to see its name", "Click a place to %s" % ("use the tool chosen above" if setup else "pick it"),
+           "Scroll to zoom, drag to move", "Double-click to see the whole floor"]
+    rows.append(("Using the map", [("", t) for t in how]))
+    return rows
+
+
+LEGEND_CSS = """<style>
+.evac-legend {display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:14px 26px;
+  margin-top:6px; padding:14px 16px; border:1px solid #e3e6ec; border-radius:10px; background:#fafbfc;}
+.evac-legend h5 {margin:0 0 6px 0; font-size:0.78rem; letter-spacing:.06em; text-transform:uppercase; color:#5b6472;}
+.evac-legend .row {display:flex; align-items:center; gap:8px; margin:3px 0; font-size:0.9rem; color:#1f2733; line-height:1.25;}
+.evac-legend .row svg {flex:0 0 34px;}
+.evac-legend .tip {padding-left:2px;}
+.evac-legend .dot {color:#9aa3ad; margin-right:7px;}
+</style>"""
+
+
+def legend_html(poster=True, setup=False):
+    """The legend as one HTML block (render with st.markdown(..., unsafe_allow_html=True))."""
+    parts = []
+    for title, items in legend_rows(poster, setup):
+        rows = "".join("<div class='row'>%s<span>%s</span></div>" % (icon, text) if icon else
+                       "<div class='row tip'><span class='dot'>&bull;</span>%s</div>" % text for icon, text in items)
+        parts.append("<div><h5>%s</h5>%s</div>" % (title, rows))
+    return LEGEND_CSS + "<div class='evac-legend'><div style='grid-column:1/-1;font-weight:700'>Map key</div>%s</div>" % "".join(parts)

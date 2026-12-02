@@ -5,3 +5,5 @@ output.sas
 third_party/
 tools/bin/
 runs/
+# full-resolution poster photos (only the straightened copies in docs/maps/rectified are committed)
+docs/maps/posters/*.jpg
