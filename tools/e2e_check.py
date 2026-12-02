@@ -48,7 +48,7 @@ def main():
         pg.locator("[data-testid=stSidebar] [data-testid=stSelectbox]").first.click()
         pg.get_by_role("option", name="s6_midrun_block_lower").click()
         pg.wait_for_timeout(1500)
-        pg.get_by_role("button", name="Start").click()
+        pg.get_by_role("button", name="Start", exact=True).first.click()       # the Start above the map
         pg.wait_for_selector(".evac-banner", timeout=90000)
         pg.wait_for_timeout(2500)
         pg.screenshot(path=str(OUT / "1_started.png"))
@@ -113,6 +113,19 @@ def main():
         pg.wait_for_timeout(3000)
         check(not pg.locator("[data-testid=stSidebar]").is_visible(), "presenter mode did not hide the sidebar")
         pg.screenshot(path=str(OUT / "7_presenter.png"))
+
+        # back to the setup (still in presenter mode, where the sidebar is hidden), then clear it
+        pg.get_by_role("button", name="New scenario").click()
+        pg.wait_for_timeout(3000)
+        body = pg.inner_text("body")
+        check(pg.locator(".evac-banner").count() == 0, "New scenario did not end the run")
+        check("Set up the scenario on the map (1 group)" in body, "New scenario did not keep the setup")
+        pg.screenshot(path=str(OUT / "8_new_scenario.png"))
+        pg.get_by_role("button", name="Clear", exact=True).click()
+        pg.wait_for_timeout(2500)
+        check("Set up the scenario on the map (0 groups)" in pg.inner_text("body"), "Clear did not empty the setup")
+        check(pg.get_by_role("button", name="Start", exact=True).first.is_disabled(), "Start is enabled with no groups")
+        pg.screenshot(path=str(OUT / "9_cleared.png"))
 
         problems += ["browser error: " + e for e in errs]
         br.close()

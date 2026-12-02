@@ -41,6 +41,66 @@ def change_sentences(event, group_names=None):
     return out
 
 
+def _what_you_did(rec, label):
+    what = []
+    if rec.get("block"):
+        what.append("you blocked " + ", ".join(label(i) for i in rec["block"]))
+    if rec.get("unblock"):
+        what.append("you unblocked " + ", ".join(label(i) for i in rec["unblock"]))
+    return " and ".join(what)
+
+
+def group_logs(log, group_ids, label, describe, outcome=None):
+    """Split the simulation log (Simulation.log) into one story per group, oldest first.
+
+    label(node) -> place name, describe(action) -> plain sentence. outcome: {gid: (status, place)} for the
+    groups' current state; a finished group (out, sheltered, stuck) gets a closing line.
+    Returns ({gid: [lines]}, [event lines]). Event lines are what applies to everyone: the earthquake
+    shaking, and every block / unblock with who it made re-plan. A group's own story shows a block only
+    when the group re-planned because of it."""
+    stories = {g: [] for g in group_ids}
+    events = []
+    first_done = {}
+    for rec in log:
+        if rec["type"] == "step":
+            n = rec["n"]
+            if rec.get("shaking"):
+                events.append("Step %d: everyone drops, covers and waits for the shaking to stop" % n)
+            for gid, acts in rec.get("actions", {}).items():
+                if gid in stories and acts:
+                    stories[gid].append("Step %d: %s" % (n, "; ".join(describe(a) for a in acts)))
+            for gid, status in rec.get("statuses", {}).items():
+                if status != "walking" and gid not in first_done:
+                    first_done[gid] = n
+                elif status == "walking":
+                    first_done.pop(gid, None)      # left a shelter again after a later unblock
+            continue
+        did = _what_you_did(rec, label)
+        if not did:
+            continue
+        n = rec["after_step"]
+        replanned = rec.get("replanned", [])
+        events.append("After step %d: %s - %s" % (n, did, ("re-planned " + ", ".join(replanned)) if replanned
+                                                    else "nobody was affected"))
+        for gid in replanned:
+            if gid not in stories:
+                continue
+            ch = rec.get("changes", {}).get(gid)
+            effect = change_sentences({"changes": {gid: ch}}, {gid: "It"})[0] if ch else "Its route stayed the same."
+            stories[gid].append("After step %d: re-planned because %s. %s" % (n, did, effect))
+        for gid in rec.get("stuck", []):
+            if gid in stories and gid not in replanned:
+                stories[gid].append("After step %d: no way out any more because %s." % (n, did))
+    for gid, (status, place) in (outcome or {}).items():
+        if gid not in stories or status == "walking":
+            continue
+        when = " (step %d)" % first_done[gid] if gid in first_done else ""
+        stories[gid].append({"out": "Result: out of the building%s." % when,
+                             "sheltered": "Result: sheltering at %s and waiting for responders%s." % (place, when),
+                             "stuck": "Result: STUCK at %s - no way out%s." % (place, when)}.get(status, status))
+    return stories, events
+
+
 def banner_html(s, scenario_text="", replay=False, replay_note=""):
     """The big status strip at the top of the page."""
     cls = CLASS_OF[s["state"]]

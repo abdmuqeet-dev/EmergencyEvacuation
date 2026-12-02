@@ -3,6 +3,7 @@ r"""Phase 7 done-check: schematic layout, map drawing, and the Streamlit app.
 Run from the project root:  .venv\Scripts\python -m unittest tests.test_phase7 -v   (about 2 minutes)
 Start the app:              .venv\Scripts\streamlit run src\app.py
 """
+import copy
 import itertools
 import json
 import math
@@ -30,27 +31,47 @@ class LayoutTests(unittest.TestCase):
             self.assertIn(i, L.pos, i)
             self.assertTrue(all(math.isfinite(v) for v in L.pos[i]), i)
 
-    def test_no_two_rooms_overlap(self):
+    def test_positions_file_matches_the_building(self):
+        """data/map_positions.json has exactly the building's nodes, each under its own floor."""
+        raw = json.loads((ROOT / "data" / "map_positions.json").read_text(encoding="utf-8"))
+        listed = {i: f for f, m in raw.items() if f != "_about" for i in m}
+        self.assertEqual(set(listed), set(B.locations()))
+        self.assertEqual([i for i, f in listed.items() if B.nodes[i]["floor"] != f], [])
+
+    def test_every_node_lies_on_its_floor_poster(self):
+        from PIL import Image
+        for f in graph.FLOOR_ORDER:
+            with Image.open(layout.image_path(f)) as im:
+                w, h = im.size
+            for i in floor_nodes(f):
+                x, y = L.pos[i]
+                self.assertTrue(0 <= x <= w and -h <= y <= 0, (i, x, y, w, h))
+
+    def test_no_two_room_boxes_overlap(self):
         for f in graph.FLOOR_ORDER:
             rooms = [i for i in L.sizes if B.nodes[i].get("floor") == f]
             for a, c in itertools.combinations(rooms, 2):
                 (x1, y1), (x2, y2) = L.pos[a], L.pos[c]
-                self.assertFalse(abs(x1 - x2) < layout.ROOM_W - 1 and abs(y1 - y2) < layout.ROOM_H - 1, (f, a, c))
+                (w1, h1), (w2, h2) = L.sizes[a], L.sizes[c]
+                self.assertFalse(abs(x1 - x2) < (w1 + w2) / 2 - 0.5 and abs(y1 - y2) < (h1 + h2) / 2 - 0.5, (f, a, c))
 
-    def test_no_room_covers_a_stair_elevator_or_exit(self):
+    def test_no_room_box_covers_a_stair_elevator_or_exit(self):
         for f in graph.FLOOR_ORDER:
             fixed = [i for i in floor_nodes(f) if B.nodes[i]["type"] in ("stair", "elevator", "exit")]
             for r in (i for i in L.sizes if B.nodes[i].get("floor") == f):
+                w, h = L.sizes[r]
                 for s in fixed:
                     dx, dy = abs(L.pos[r][0] - L.pos[s][0]), abs(L.pos[r][1] - L.pos[s][1])
-                    self.assertFalse(dx < layout.ROOM_W / 2 and dy < layout.ROOM_H / 2, (r, s))
+                    self.assertFalse(dx < w / 2 - 0.5 and dy < h / 2 - 0.5, (r, s))
 
     def test_rooms_sit_close_to_their_corridor(self):
+        """A room is drawn in the same part of the floor as the corridor it opens onto (posters are ~1600 px wide;
+        the longest link is room 202 on the open 2nd floor)."""
         far = []
         for e in B.edges:
             for r, p in ((e["from"], e["to"]), (e["to"], e["from"])):
-                if r in L.sizes and p in L.pos and r != "L6_r606" and B.nodes[p].get("floor") == B.nodes[r].get("floor"):
-                    if math.dist(L.pos[r], L.pos[p]) > 220:
+                if r in L.sizes and p in L.pos and B.nodes[p].get("floor") == B.nodes[r].get("floor"):
+                    if math.dist(L.pos[r], L.pos[p]) > 500:
                         far.append(r)
         self.assertEqual(far, [])
 
@@ -73,16 +94,27 @@ class LayoutTests(unittest.TestCase):
         self.assertGreater(L.pos["exit_L0_N"][1], L.pos["exit_L0_S4"][1])
         # the unnumbered 2nd-floor stair (stair 1) is north-west of stair 2
         self.assertGreater(L.pos["stair_1_L2"][1], L.pos["stair_2_L2"][1])
-        # stair 5 is on the east side of the ring floors
+        # on the ring floors stair 5 is inside the ring, in its north-east part, beside the east corridor
         for n in range(3, 7):
-            ring = [L.pos[i][0] for i in floor_nodes("L%d" % n) if i.startswith("L%d_c_" % n)]
-            self.assertGreater(L.pos["stair_5_L%d" % n][0], max(ring))
+            f = "L%d" % n
+            ring = [L.pos[i] for i in floor_nodes(f) if i.startswith(f + "_c_")]
+            cx = sum(p[0] for p in ring) / len(ring)
+            cy = sum(p[1] for p in ring) / len(ring)
+            s5 = L.pos["stair_5_" + f]
+            self.assertGreater(s5[0], cx, f)
+            self.assertGreater(s5[1], cy, f)
+            self.assertLess(s5[0], L.pos[f + "_c_s_stair"][0], f)     # west of the east corridor
 
     def test_stairs_line_up_between_floors(self):
-        """The same stair sits in about the same place on the floors above each other (L3-L6 exactly)."""
-        for n in range(3, 6):
-            self.assertEqual(L.pos["stair_2_L%d" % n], L.pos["stair_2_L%d" % (n + 1)])
-            self.assertEqual(L.pos["stair_5_L%d" % n], L.pos["stair_5_L%d" % (n + 1)])
+        """Stair 2 to stair 5 is the same offset on every ring floor (the posters are framed a little
+        differently, so absolute positions differ, but the building does not)."""
+        def offset(f):
+            (x2, y2), (x5, y5) = L.pos["stair_2_" + f], L.pos["stair_5_" + f]
+            return x5 - x2, y5 - y2
+        ref = offset("L3")
+        for n in range(4, 7):
+            dx, dy = offset("L%d" % n)
+            self.assertLess(math.hypot(dx - ref[0], dy - ref[1]), 0.1 * math.hypot(*ref), n)
 
 
 class MapTests(unittest.TestCase):
@@ -97,12 +129,48 @@ class MapTests(unittest.TestCase):
         self.assertEqual(ids, {i for i in floor_nodes("L3")})
 
     def test_blocked_rooms_are_red_and_blocked_places_get_a_marker(self):
-        calm = mapview.floor_figure("L3", B)
-        fire = mapview.floor_figure("L3", B, blocked={"L3_r301", "stair_5_L3"})
+        calm = mapview.floor_figure("L3", B, background=False)
+        fire = mapview.floor_figure("L3", B, blocked={"L3_r301", "stair_5_L3"}, background=False)
         reds = lambda f: sum(1 for s in f.layout.shapes if s.fillcolor == mapview.BLOCK_FILL)  # noqa: E731
         self.assertEqual(reds(calm), 0)
         self.assertEqual(reds(fire), 1)
         self.assertTrue(any(t.name == "blocked" for t in fire.data))
+
+    def test_legend_matches_the_map(self):
+        """The legend draws the map's own symbols and colours: rings on the poster, filled symbols on the plain
+        map; the setup map's legend has no routes or picks."""
+        sections = lambda rows: [t for t, _ in rows]  # noqa: E731
+        run = mapview.legend_rows(poster=True)
+        self.assertEqual(sections(run), ["Groups", "Routes", "Places", "Blocked", "Using the map"])
+        self.assertEqual(sections(mapview.legend_rows(poster=True, setup=True)),
+                         ["Groups", "Places", "Blocked / hazard", "Using the map"])
+        places = dict(run)["Places"]
+        self.assertTrue(all("fill='none'" in icon for icon, _ in places))                     # rings on the poster
+        plain = dict(mapview.legend_rows(poster=False))["Places"]
+        self.assertTrue(all("fill='none'" not in icon for icon, _ in plain))                  # filled on the plain map
+        for color in (mapview.STAIR_COLOR, mapview.ELEV_COLOR, mapview.EXIT_COLOR):
+            self.assertTrue(any(color in icon for icon, _ in places), color)
+        html = mapview.legend_html()
+        self.assertIn(mapview.GHOST_COLOR, html)
+        self.assertIn(mapview.PICK_COLOR, html)
+        self.assertIn(mapview.group_color(0), html)
+        self.assertNotIn("\\2022", html)
+
+    def test_poster_background(self):
+        """By default the floor's poster is the background, placed over the image's own pixel frame; only
+        blocked rooms get a box (a red tint) and the plain map's room boxes are left out."""
+        fig = mapview.floor_figure("L3", B, blocked={"L3_r301"})
+        self.assertEqual(len(fig.layout.images), 1)
+        img = fig.layout.images[0]
+        self.assertTrue(img.source.startswith("data:image/jpeg;base64,"))
+        self.assertEqual((img.x, img.y, img.sizex, img.sizey), (0, 0, 2400, 1600))
+        rects = [s for s in fig.layout.shapes if s.type == "rect"]
+        self.assertEqual(len(rects), 1)
+        plain = mapview.floor_figure("L3", B, background=False)
+        self.assertEqual(len(plain.layout.images), 0)
+        self.assertGreater(len([s for s in plain.layout.shapes if s.type == "rect"]), 40)
+        for f in graph.FLOOR_ORDER:
+            self.assertIsNotNone(mapview.background_image(f), f)
 
     def test_routes_are_only_drawn_on_the_floor_they_are_on(self):
         g = {"id": "g1", "location": "stair_2_L3", "status": "walking", "color": "#d62728", "trail": [],
@@ -207,6 +275,29 @@ class ViewModelTests(unittest.TestCase):
         self.assertTrue(any("g4 has no way out" in t for t in text))
         self.assertTrue(any("the same length" in t for t in text))
         self.assertEqual(viewmodel.change_sentences({}), [])
+
+    def test_group_logs_give_each_group_its_own_story(self):
+        import viewmodel
+        log = [
+            {"type": "step", "n": 1, "shaking": True, "actions": {}, "statuses": {"g1": "walking", "g2": "walking"}},
+            {"type": "step", "n": 2, "shaking": False, "actions": {"g1": ["a1"], "g2": ["b1", "b2"]},
+             "statuses": {"g1": "walking", "g2": "walking"}},
+            {"type": "event", "after_step": 2, "block": ["S5"], "unblock": [], "replanned": ["g1"], "stuck": [],
+             "changes": {"g1": {"before": 4, "after": 6, "was": "walking", "now": "walking"}}},
+            {"type": "event", "after_step": 2, "block": ["C9"], "unblock": [], "replanned": [], "stuck": [], "changes": {}},
+            {"type": "step", "n": 3, "shaking": False, "actions": {"g1": ["a2"]}, "statuses": {"g1": "walking", "g2": "out"}},
+        ]
+        stories, events = viewmodel.group_logs(log, ["g1", "g2"], lambda i: "place " + i, lambda a: "does " + a,
+                                               outcome={"g1": ("walking", "x"), "g2": ("out", "y")})
+        self.assertEqual(stories["g1"], [
+            "Step 2: does a1",
+            "After step 2: re-planned because you blocked place S5. It is re-routed: 4 -> 6 actions left (2 actions longer).",
+            "Step 3: does a2"])                                                   # oldest first, only its own lines
+        self.assertEqual(stories["g2"], ["Step 2: does b1; does b2", "Result: out of the building (step 3)."])
+        self.assertEqual(events, [
+            "Step 1: everyone drops, covers and waits for the shaking to stop",
+            "After step 2: you blocked place S5 - re-planned g1",
+            "After step 2: you blocked place C9 - nobody was affected"])
 
 
 class FramesAndOverviewTests(unittest.TestCase):
@@ -395,6 +486,21 @@ class AppTests(unittest.TestCase):
         self.assertEqual([e.value for e in at.exception], [])
         self.assertIn("stSidebar", css())
 
+    def test_the_log_has_one_tab_per_group(self):
+        at = self.new_app()
+        at.sidebar.selectbox[0].select("s6c_crowded_midrun_block").run()
+        self.press(at, "Start", sidebar=True)
+        self.press(at, "Next step")
+        gids = list(at.session_state["sim"].groups)
+        self.assertEqual(len(gids), 4)
+        self.assertEqual([t.label for t in at.tabs], gids + ["Events"])
+        for t, gid in zip(at.tabs, gids):
+            texts = [x.value for x in t.text]
+            self.assertTrue(texts and all(x.startswith("Step 1: ") for x in texts), (gid, texts))
+            self.assertTrue(all(o not in " ".join(texts) for o in gids if o != gid))   # no other group's lines
+        self.press(at, "Next step")
+        self.assertEqual([t.label for t in at.tabs], gids + ["Events"])   # names stay the same as the run goes on
+
     def test_the_log_and_group_panel_use_plain_words(self):
         at = self.new_app()
         self.press(at, "Start", sidebar=True)
@@ -418,6 +524,81 @@ class AppTests(unittest.TestCase):
         at.sidebar.selectbox[0].select("(start blank)").run()
         start = at.sidebar.button[[b.label for b in at.sidebar.button].index("Start")]
         self.assertTrue(start.disabled)
+        self.assertTrue(at.button(key="start_main").disabled)
+
+    def test_new_scenario_returns_to_the_setup_without_the_runs_blocks(self):
+        at = self.new_app()
+        at.sidebar.selectbox[0].select("s6_midrun_block_lower").run()
+        setup = copy.deepcopy(at.session_state["draft"])
+        self.press(at, "Start", sidebar=True)
+        self.press(at, "Next step")
+        at.multiselect(key="picked").set_value(["L0_c_c_n"]).run()
+        self.press(at, "Block")
+        at.toggle(key="poster_bg").set_value(False).run()
+        self.press(at, "New scenario")
+        self.assertIsNone(at.session_state["sim"])
+        self.assertEqual([m for m in at.markdown if "<div class='evac-banner" in m.value], [])   # the run is gone
+        self.assertEqual(at.session_state["draft"], setup)                  # same setup, the mid-run block not added
+        self.assertNotIn("L0_c_c_n", at.session_state["draft"].get("blocked", []))
+        self.assertEqual(at.session_state["picked"], [])
+        self.assertIsNone(at.session_state["message"])
+        self.assertFalse(at.session_state["poster_bg"])                    # display switches stay as they were
+        self.assertEqual(at.session_state["scenario_choice"], "s6_midrun_block_lower")
+        self.assertFalse(at.sidebar.selectbox[0].disabled)                 # the setup is editable again
+        self.press(at, "Start")                                             # the Start above the map
+        self.assertIn("0 of 1 out of the building", self.banner(at))
+        self.assertIn("0 re-plans", self.banner(at))
+
+    def test_clear_gives_a_blank_setup_and_presets_still_load(self):
+        at = self.new_app()
+        self.press(at, "Start", sidebar=True)
+        self.press(at, "New scenario")
+        self.press(at, "Clear")
+        self.assertEqual(at.session_state["draft"]["groups"], [])
+        self.assertEqual(at.session_state["scenario_choice"], "(start blank)")
+        self.assertEqual(at.sidebar.selectbox[0].value, "(start blank)")
+        self.assertTrue(at.button(key="start_main").disabled)
+        at.sidebar.selectbox[0].select("s0_fire_ground_floor_baseline").run()
+        self.assertEqual(len(at.session_state["draft"]["groups"]), 1)
+
+    def test_floor_names_never_change(self):
+        """Streamlit remembers a radio choice by its displayed text, so a floor name that changed with the group
+        count ("3rd (1)" -> "3rd (2)") sent the map back to the Lower floor. Counts go in the captions instead."""
+        names = ["Lower", "1st", "2nd", "3rd", "4th", "5th", "6th"]
+        at = self.new_app()
+        radio = at.radio(key="setup_floor")
+        self.assertEqual(list(radio.options), names)
+        for room in ("L5_r510", "L5_r512"):
+            at.sidebar.selectbox(key="addfloor").select("L5").run()
+            at.sidebar.selectbox(key="addloc").select(room).run()
+            self.press(at, "Add group", sidebar=True)
+            self.assertEqual(list(at.radio(key="setup_floor").options), names)
+        self.press(at, "Start", sidebar=True)
+        self.press(at, "Next step")
+        self.assertEqual(list(at.radio(key="floor_radio").options), names)
+
+    def test_timeline_labels_are_unique_when_blocking_twice_in_one_step(self):
+        at = self.new_app()
+        self.press(at, "Start", sidebar=True)
+        self.press(at, "Next step")
+        for node in ("L6_c_w_mid", "L6_c_w_s"):
+            at.multiselect(key="picked").set_value([node]).run()
+            self.press(at, "Block")
+        labels = list(at.select_slider(key="tl").options)
+        self.assertEqual(labels, ["Start", "Step 1", "Step 1, blocked", "Step 1, blocked (2)"])
+        self.assertNotIn("Replay", self.banner(at))
+        self.assertFalse(self.button(at, "Next step").disabled)
+
+    def test_the_setup_is_locked_during_a_run(self):
+        at = self.new_app()
+        self.press(at, "Start", sidebar=True)
+        self.assertTrue(at.sidebar.selectbox[0].disabled)                  # scenario list
+        self.assertTrue(all(c.disabled for c in at.sidebar.checkbox))
+        labels = [b.label for b in at.sidebar.button]
+        self.assertNotIn("Start", labels)
+        self.assertNotIn("Add group", labels)
+        self.assertTrue(all(b.disabled for b in at.sidebar.button if b.label == "x"))
+        self.assertIn("setup is locked", " ".join(i.value for i in at.sidebar.info))
 
 
 if __name__ == "__main__":
