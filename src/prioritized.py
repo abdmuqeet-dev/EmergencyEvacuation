@@ -19,12 +19,14 @@ import generate_problem
 import planner
 
 
-def solve_partial(b, scn, rule_result, domain, workdir, search=planner.OPTIMAL, timeout=120, verbose=False):
+def solve_partial(b, scn, rule_result, domain, workdir, search=planner.OPTIMAL, timeout=120, verbose=False,
+                  on_group=None):
     """Like solve(), but a group with no plan is skipped instead of failing everything.
 
     Returns (plan, total_cost, stuck_ids). Stuck groups use no slots, so the plan for the others
     is still valid for a problem that contains only them (give the crowding config an explicit
     "waves" so the slot names do not change when a group drops out).
+    on_group(index, id) is called before each group is planned (index counts from 0).
     """
     groups = scn["groups"]
     cap, n_waves = generate_problem.crowding_config(b, scn, groups)
@@ -38,6 +40,8 @@ def solve_partial(b, scn, rule_result, domain, workdir, search=planner.OPTIMAL, 
         sub = dict(scn, groups=[g], crowding={"stair_capacity": cap, "waves": n_waves})
         path = workdir / ("sub_%s.pddl" % g["id"])
         path.write_text(generate_problem.build_problem(b, sub, rule_result, used_slots=used, shaking=False))
+        if on_group:
+            on_group(i - 1, g["id"])
         if verbose:
             print("  planning group %s (%d/%d)..." % (g["id"], i, len(groups)), file=sys.stderr, flush=True)
         result = planner.solve(domain, path, search, timeout)

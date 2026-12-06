@@ -10,6 +10,7 @@ replay any earlier moment. The Presenter switch hides the sidebar for a projecto
 import copy
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -18,6 +19,7 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import graph  # noqa: E402
 import mapview  # noqa: E402
+import planner  # noqa: E402
 import run  # noqa: E402
 import simulation  # noqa: E402
 import viewmodel  # noqa: E402
@@ -142,12 +144,50 @@ def init_state():
     ss.setdefault("start_error", None)
 
 
+def run_planning(work, crowded=False, full=True, title="Planning routes"):
+    """Run work(progress) on a background thread behind a loading screen that shows what it is doing, and
+    return its result (or raise its error). full: a blank screen over the whole page; otherwise a card in
+    the middle, the page (and the map) still visible behind it. Either way nothing else can be clicked, which
+    would restart the page and abandon the planning. The thread makes no Streamlit calls."""
+    state, result = viewmodel.loading_state(), {}
+
+    def progress(stage, done, total, gid):
+        state.update(stage=stage, done=done, total=total, gid=gid)
+
+    def target():
+        try:
+            result["value"] = work(progress)
+        except BaseException as e:         # handed back to the page below
+            result["error"] = e
+
+    screen, text = st.empty(), st.empty()
+    screen.markdown(viewmodel.LOADING_CSS + (viewmodel.FULL_SCREEN if full else viewmodel.CARD), unsafe_allow_html=True)
+    t0, shown = time.time(), None
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    while True:
+        html = viewmodel.loading_html(state, time.time() - t0, crowded, title)
+        if html != shown:
+            text.markdown(html, unsafe_allow_html=True)
+            shown = html
+        if not worker.is_alive():
+            break
+        worker.join(0.2)
+    screen.empty()
+    text.empty()
+    if "error" in result:
+        raise result["error"]
+    return result["value"]
+
+
 def new_simulation(b, scn_name=None):
     ss = st.session_state
     scn = {k: v for k, v in ss.draft.items() if k != "description"}
     scn["name"] = scn_name or ss.draft.get("name", "scenario")
-    with st.spinner("Planning routes..."):
-        ss.sim = simulation.Simulation(scn, building=b, workdir=ROOT / "runs" / "app" / scn["name"])
+    ss.sim = run_planning(
+        lambda progress: simulation.Simulation(scn, building=b, workdir=ROOT / "runs" / "app" / scn["name"],
+                                               progress=progress),
+        crowded=bool(scn.get("crowding")))
     ss.picked, ss.last_sel, ss.message = [], [], None
     ss.playing, ss.tl, ss.follow = False, 0, True
     counts = {f: sum(1 for g in ss.sim.groups.values() if b.floor(g["location"]) == f) for f in FLOORS}
@@ -224,16 +264,35 @@ def sidebar(b):
             d["groups"].append({"id": "g%d" % n, "location": loc, "mobility_impaired": bool(mob), "size": int(size)})
             st.rerun()
     if st.sidebar.button("Start", type="primary", disabled=not d["groups"], width="stretch", key="start_sidebar"):
-        start(b)
+        start()
 
 
-def start(b):
-    """Start a run from the setup. A planning error is kept in start_error and shown on the setup screen."""
+def start(scn_name=None):
+    """Start (or restart) a run: only note it and rerun, so plan_pending() can draw the loading screen
+    before anything else is on the page."""
+    st.session_state.pending = {"name": scn_name}
+    st.rerun()
+
+
+# Widgets that are not drawn during the loading run would be forgotten by Streamlit; writing their values
+# back keeps them (display switches, speed, the chosen scenario and the setup tools).
+KEEP_WHILE_PLANNING = ("presenter", "poster_bg", "speed", "scenario_choice", "setup_tool", "setup_mob",
+                       "setup_size", "setup_floor")
+
+
+def plan_pending(b):
+    """Plan the run asked for by start(). A planning error is kept in start_error and shown on the setup screen."""
     ss = st.session_state
+    request = ss.pop("pending", None)
+    if request is None:
+        return
+    for key in KEEP_WHILE_PLANNING:
+        if key in ss:
+            ss[key] = ss[key]
     ss.start_error = None
     try:
-        new_simulation(b)
-    except (ValueError, run.PlanInvalid) as e:
+        new_simulation(b, request["name"])
+    except (ValueError, run.PlanInvalid, planner.PlannerError) as e:
         ss.sim = None
         ss.start_error = str(e)
     st.rerun()
@@ -299,8 +358,7 @@ def controls(sim, b, live):
                 sim.step()
         st.rerun()
     if c[4].button("Restart", width="stretch", help="Run the same scenario again from the start"):
-        new_simulation(b, ss.sim.scn.get("name"))
-        st.rerun()
+        start(ss.sim.scn.get("name"))
     c[5].button("New scenario", on_click=end_run, width="stretch", key="new_scenario",
                 help="End this run and go back to the setup to change it or build another one")
     if not live:
@@ -350,10 +408,17 @@ def block_panel(sim, b, live):
 def _apply(sim, block=(), unblock=()):
     ss = st.session_state
     ss.playing = False
+
+    def work(progress):
+        sim.progress = progress
+        try:
+            return sim.update(block=block, unblock=unblock)
+        finally:
+            sim.progress = None
+
     try:
-        with st.spinner("Re-planning the affected groups..."):
-            ev = sim.update(block=block, unblock=unblock)
-    except (ValueError, run.PlanInvalid) as e:
+        ev = run_planning(work, crowded=sim.crowded, full=False, title="Re-planning")
+    except (ValueError, run.PlanInvalid, planner.PlannerError) as e:
         ss.message = "Could not apply: %s" % e
         st.rerun()
     sentences = viewmodel.change_sentences(ev)
@@ -469,7 +534,7 @@ def setup_panel(b):
     top[1].button("Clear", on_click=clear_setup, width="stretch", key="clear_setup",
                   help="Remove every group, hazard and blocked place and start from a blank scenario")
     if top[2].button("Start", type="primary", disabled=not n, width="stretch", key="start_main"):
-        start(b)
+        start()
     if ss.start_error:
         st.error("Could not start: %s" % ss.start_error)
     c = st.columns([3.2, 1.1, 1.1])
@@ -554,6 +619,7 @@ def main():
     if ss.pop("clear_picks", False):
         ss.picked = []
         ss.last_sel = []
+    plan_pending(b)
     sidebar(b)
     st.markdown(viewmodel.CSS + (viewmodel.PRESENTER_CSS if ss.presenter else ""), unsafe_allow_html=True)
     head = st.columns([5, 1.4, 1.4])

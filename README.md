@@ -26,6 +26,8 @@ Team: Abdul Muqeet Ahmed, Ammar Mohiuddin, Siddhi Mane.
   - **What has happened:** one tab per group with its own steps, re-routes and result, plus an Events tab
     for the earthquake and every block or unblock.
   - **Starting over:** Restart, New scenario (back to the setup you ran) and Clear.
+  - **Planning progress:** Start and Restart show a loading screen with the group being planned, a progress
+    bar and the time taken; a re-plan after Block / Unblock shows the same as a card over the map.
 
 ## Setup (Windows)
 
@@ -88,7 +90,7 @@ it with room names.
 
 ```powershell
 .venv\Scripts\python src\suite.py                         # all scenarios; writes a local report to docs\RESULTS.md
-.venv\Scripts\python -m unittest tests.test_phase7 -v     # map and UI tests (48 tests, about 20 s)
+.venv\Scripts\python -m unittest tests.test_phase7 -v     # map and UI tests (52 tests, about 25 s)
 .venv\Scripts\python -m unittest tests.test_phase2 tests.test_phase3 tests.test_phase4 tests.test_phase5 tests.test_phase6   # planner tests (65 tests, about 40 s)
 .venv\Scripts\python tools\check_costs.py                 # checks evacuation costs stay below the shelter costs
 ```

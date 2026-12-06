@@ -276,6 +276,39 @@ class ViewModelTests(unittest.TestCase):
         self.assertTrue(any("the same length" in t for t in text))
         self.assertEqual(viewmodel.change_sentences({}), [])
 
+    def test_loading_screen_tells_what_is_happening(self):
+        import viewmodel
+        s = viewmodel.loading_state()
+        self.assertIn("Preparing the building", viewmodel.loading_html(s, 0))
+        s.update(stage="group", done=2, total=12, gid="g3")
+        quick = viewmodel.loading_html(s, 1, crowded=True)
+        self.assertIn("Planning routes...", quick)
+        self.assertIn("Group g3 (3 of 12)", quick)
+        self.assertIn("2 of 12 groups planned", quick)
+        self.assertIn("1 second<", quick)
+        self.assertNotIn("evac-load-note", quick)                       # no extra text while it is still quick
+        slow = viewmodel.loading_html(s, 6, crowded=True)
+        self.assertIn("Crowded stairs take longer", slow)
+        self.assertNotIn("Still working", slow)
+        self.assertIn("Still working", viewmodel.loading_html(s, 25, crowded=True))
+        s.update(stage="validate", done=12, gid=None)
+        self.assertIn("validator (VAL)", viewmodel.loading_html(s, 30))
+        one = viewmodel.loading_html({"stage": "group", "done": 0, "total": 1, "gid": "g1"}, 6)
+        self.assertNotIn("evac-bar", one)                               # no progress bar for a single group
+        self.assertIn("shortest safe route", one)
+
+    def test_the_planner_reports_its_progress(self):
+        import simulation
+        for name in ("s6c_crowded_midrun_block", "s1_fire_floor4_near_stair5"):
+            scn = json.loads((ROOT / "tests" / "scenarios" / (name + ".json")).read_text(encoding="utf-8"))
+            scn = {k: v for k, v in scn.items() if k not in ("expect", "script")}
+            seen = []
+            simulation.Simulation(scn, building=B, workdir=ROOT / "runs" / "app" / "progress_test",
+                                  progress=lambda *a: seen.append(a))
+            ids = [g["id"] for g in scn["groups"]]
+            self.assertEqual(seen, [("group", i, len(ids), g) for i, g in enumerate(ids)]
+                             + [("validate", len(ids), len(ids), None)], name)
+
     def test_group_logs_give_each_group_its_own_story(self):
         import viewmodel
         log = [
@@ -588,6 +621,32 @@ class AppTests(unittest.TestCase):
         self.assertEqual(labels, ["Start", "Step 1", "Step 1, blocked", "Step 1, blocked (2)"])
         self.assertNotIn("Replay", self.banner(at))
         self.assertFalse(self.button(at, "Next step").disabled)
+
+    def test_planning_keeps_the_switches_and_leaves_no_loading_screen(self):
+        at = self.new_app()
+        at.toggle(key="presenter").set_value(True).run()
+        at.toggle(key="poster_bg").set_value(False).run()
+        self.press(at, "Start")
+        at.select_slider(key="speed").set_value(4).run()
+        self.press(at, "Next step")
+        self.press(at, "Restart")
+        self.assertIn("0 of 1 out of the building", self.banner(at))
+        self.assertIn("Start", self.banner(at))
+        self.assertTrue(at.session_state["presenter"])
+        self.assertFalse(at.session_state["poster_bg"])
+        self.assertEqual(at.session_state["speed"], 4)
+        self.assertEqual(at.session_state["scenario_choice"], "s1_fire_floor4_near_stair5")
+        self.assertEqual([m.value for m in at.markdown if "<div class='evac-load" in m.value], [])
+
+    def test_a_plan_that_cannot_start_returns_to_the_setup_with_the_reason(self):
+        at = self.new_app()
+        at.session_state["draft"]["groups"][0]["location"] = "exit_L1_S"          # a start the planner rejects
+        at.session_state["pending"] = {"name": None}
+        at.run()
+        self.assertEqual([e.value for e in at.exception], [])
+        self.assertIsNone(at.session_state["sim"])
+        self.assertIn("starts at an exit", at.session_state["start_error"])
+        self.assertIn("Could not start", " ".join(e.value for e in at.error))
 
     def test_the_setup_is_locked_during_a_run(self):
         at = self.new_app()

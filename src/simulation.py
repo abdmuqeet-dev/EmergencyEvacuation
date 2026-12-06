@@ -97,7 +97,11 @@ def violations(sim):
 
 
 class Simulation:
-    def __init__(self, scenario, building=None, workdir=None, search=planner.OPTIMAL, timeout=120, check=True, unit=None):
+    def __init__(self, scenario, building=None, workdir=None, search=planner.OPTIMAL, timeout=120, check=True, unit=None,
+                 progress=None):
+        # progress(stage, done, total, group id), called while planning: stage "group" before each group is planned
+        # (done = groups already planned), "validate" before VAL checks the result. For a loading screen.
+        self.progress = progress
         self.scn = scenario if isinstance(scenario, dict) else json.loads(Path(scenario).read_text())
         self.b = building or graph.Building()
         self.search, self.timeout, self.check = search, timeout, check
@@ -267,14 +271,18 @@ class Simulation:
         r = rules.apply(scn, self.b)
         r_plan = dataclasses.replace(r, shaking=False)   # shaking is handled by step()
         plans, stuck, joined = {}, [], []
+        report = self.progress or (lambda *a: None)
         if self.crowded:
-            joined, _, stuck = prioritized.solve_partial(self.b, scn, r_plan, run.DOMAIN, rdir, self.search, self.timeout)
+            joined, _, stuck = prioritized.solve_partial(
+                self.b, scn, r_plan, run.DOMAIN, rdir, self.search, self.timeout,
+                on_group=lambda i, gid: report("group", i, len(gl), gid))
             lower = {g["id"].lower(): g["id"] for g in gl}
             plans = {g["id"]: [] for g in gl if g["id"] not in stuck}
             for a in joined:
                 plans[lower[a.strip("()").split()[1]]].append(a)
         else:
-            for g in gl:
+            for i, g in enumerate(gl):
+                report("group", i, len(gl), g["id"])
                 sub = dict(scn, groups=[g])
                 path = rdir / ("p_%s.pddl" % g["id"])
                 path.write_text(generate_problem.build_problem(self.b, sub, r_plan, shaking=False))
@@ -287,6 +295,7 @@ class Simulation:
         valid = None
         solved = [g for g in gl if g["id"] not in stuck]
         if solved and self.check:
+            report("validate", len(gl), len(gl), None)
             prob = rdir / "problem.pddl"
             prob.write_text(generate_problem.build_problem(self.b, dict(scn, groups=solved), r, shaking=self.shaking))
             plan_file = rdir / "plan.txt"

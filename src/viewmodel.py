@@ -155,3 +155,63 @@ html {font-size: 18px;}
 .evac-big {font-size:2.6rem;}
 </style>
 """
+
+
+# ----------------------------------------------------------------------------------------------------
+# The loading screen shown while routes are planned.
+SLOW_AFTER, VERY_SLOW_AFTER = 5, 20          # seconds before the extra explanations appear
+
+
+def loading_state():
+    """What the planner is doing; updated through Simulation(progress=...)."""
+    return {"stage": "prepare", "done": 0, "total": 0, "gid": None}
+
+
+def loading_html(state, elapsed, crowded=False, title="Planning routes"):
+    """The changing part of the loading screen: stage, progress bar, time, and reassurance when it is slow."""
+    total, done = state.get("total") or 0, state.get("done") or 0
+    if state["stage"] == "group":
+        stage = "Group %s (%d of %d): finding a safe way out" % (escape(str(state["gid"])), done + 1, total)
+    elif state["stage"] == "validate":
+        stage = "Checking the plan with the validator (VAL)"
+    else:
+        stage = "Preparing the building and the scenario"
+    pct = 100 * done / total if total else 0
+    bar = "<div class='evac-bar'><div style='width:%d%%'></div></div>" % pct if total > 1 else ""
+    count = "<div class='evac-load-count'>%d of %d groups planned</div>" % (done, total) if total > 1 else ""
+    notes = []
+    if elapsed >= SLOW_AFTER:
+        if crowded:
+            notes.append("Crowded stairs take longer: each group is planned in turn around the others.")
+        elif total > 1:
+            notes.append("Each group's route is planned in turn, so more groups take longer.")
+        else:
+            notes.append("The planner is searching for the shortest safe route.")
+    if elapsed >= VERY_SLOW_AFTER:
+        notes.append("Still working. This is normal for large scenarios.")
+    return ("<div class='evac-load-text'><div class='evac-load-title'>%s...</div><div class='evac-load-stage'>%s</div>"
+            "%s%s<div class='evac-load-time'>%d second%s</div>%s</div>") % (
+        escape(title), stage, bar, count, int(elapsed), "" if int(elapsed) == 1 else "s",
+        "".join("<div class='evac-load-note'>%s</div>" % n for n in notes))
+
+
+LOADING_CSS = """<style>
+.evac-load-bg, .evac-load-shield {position:fixed; inset:0; z-index:1000000;}
+.evac-load-bg {background:#ffffff;}
+.evac-load-shield {background:transparent;}
+.evac-load-card {position:fixed; left:50%; top:16vh; transform:translateX(-50%); width:min(520px,92vw); height:330px;
+  background:#ffffff; border:1px solid #dfe3ea; border-radius:14px; box-shadow:0 12px 40px rgba(10,30,60,.22);}
+.evac-spin {position:fixed; left:calc(50% - 28px); top:calc(16vh + 28px); width:56px; height:56px; border-radius:50%;
+  border:6px solid #e3e8f0; border-top-color:#00274c; animation:evac-spin 0.9s linear infinite; z-index:1000001;}
+@keyframes evac-spin {to {transform:rotate(360deg);}}
+.evac-load-text {position:fixed; left:50%; top:calc(16vh + 104px); transform:translateX(-50%); width:min(480px,88vw);
+  text-align:center; z-index:1000002; color:#1f2733;}
+.evac-load-title {font-size:1.7rem; font-weight:700; color:#00274c;}
+.evac-load-stage {margin-top:6px; font-size:1.02rem;}
+.evac-bar {height:10px; margin:14px auto 4px; width:80%; background:#e8ecf3; border-radius:6px; overflow:hidden;}
+.evac-bar div {height:100%; background:#ff7900; border-radius:6px; transition:width .25s;}
+.evac-load-count, .evac-load-time {font-size:.86rem; color:#6a7382; margin-top:4px;}
+.evac-load-note {margin-top:8px; font-size:.9rem; color:#8a5300;}
+</style>"""
+FULL_SCREEN = "<div class='evac-load-bg'></div><div class='evac-spin'></div>"
+CARD = "<div class='evac-load-shield'><div class='evac-load-card'></div></div><div class='evac-spin'></div>"
