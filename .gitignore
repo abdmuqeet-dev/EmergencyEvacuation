@@ -7,3 +7,5 @@ tools/bin/
 runs/
 # full-resolution poster photos (only the straightened copies in docs/maps/rectified are committed)
 docs/maps/posters/*.jpg
+docs/PROJECT_PLAN.md
+docs/RESULTS.md
