@@ -87,14 +87,14 @@ it with room names.
 ## Tests and results
 
 ```powershell
-.venv\Scripts\python src\suite.py                         # all scenarios; rewrites docs\RESULTS.md
+.venv\Scripts\python src\suite.py                         # all scenarios; writes a local report to docs\RESULTS.md
 .venv\Scripts\python -m unittest tests.test_phase7 -v     # map and UI tests (48 tests, about 20 s)
 .venv\Scripts\python -m unittest tests.test_phase2 tests.test_phase3 tests.test_phase4 tests.test_phase5 tests.test_phase6   # planner tests (65 tests, about 40 s)
 .venv\Scripts\python tools\check_costs.py                 # checks evacuation costs stay below the shelter costs
 ```
 
 The scenario suite runs every file in `tests\scenarios\` against its `expect` block. A plan that VAL
-rejects is a hard failure. Latest results: [docs/RESULTS.md](docs/RESULTS.md) (11 of 11 scenarios pass).
+rejects is a hard failure. All 11 scenarios pass.
 Rerun `tools\check_costs.py` after changing `data\building.json` or the action costs.
 
 **Browser checks.** Some behaviour only shows in a real browser, so two scripts drive the app in Chrome.
@@ -144,7 +144,7 @@ If an image is missing, that floor falls back to the plain map.
 | `data/map_positions.json` | Where each node sits on its floor's poster image |
 | `tests/` | Per-phase tests and `scenarios/` (JSON scenario files with expectations) |
 | `tools/` | Toolchain scripts (VAL build, Fast Downward runner), cost check, poster straightening (`rectify_posters.py`), floor preview, and the browser checks (`e2e_check.py`, `e2e_floor_check.py`) |
-| `docs/` | `PROJECT_PLAN.md` (plan, assumptions, progress log), `RESULTS.md`, `maps/rectified/` (straightened posters) |
+| `docs/` | `maps/` (the evacuation posters: a PDF of the first photos and the straightened images) |
 | `llm/` | Reserved for the LLM layer (not started) |
 
 ## Status
@@ -152,8 +152,7 @@ If an image is missing, that floor falls back to the plain map.
 Phases 0-7 are done: setup, building graph, PDDL domain, problem generator and rule layer, crowding,
 validation and scenario suite, re-planning, and the Streamlit UI (including maps drawn on the real posters,
 a per-group log and a map key). Phase 8 (LLM announcements and an
-LLM-plan-versus-VAL comparison) and Phase 9 (report, demo script) are not started. See
-[docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md) for details and the progress log.
+LLM-plan-versus-VAL comparison) and Phase 9 (report, demo script) are not started.
 
 ## Known limits and placeholders
 
